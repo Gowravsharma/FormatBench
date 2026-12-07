@@ -1,0 +1,117 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+\usepackage{hyperref}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small Big Data Analytics (BDA) -- Proposed Project Idea (Initial Draft)}
+\fancyhead[R]{\small IIIT Raichur}
+\fancyfoot[C]{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\begin{document}
+
+% --- Title Page matching sample Initial Draft ---
+\begin{titlepage}
+    \centering
+    \vspace*{0.5cm}
+    {\Large \bfseries Indian Institute of Information Technology, Raichur\par}
+    \vspace{0.2cm}
+    {\large Department of Computer Science and Engineering\par}
+    \vspace{0.8cm}
+    \rule{\linewidth}{0.8pt}\\[0.35cm]
+    {\large \textbf{Course:} Big Data Analytics (BDA)\par}
+    \vspace{0.1cm}
+    {\large \textbf{Initial Draft -- Proposed Project Idea}\par}
+    \vspace{0.2cm}
+    \rule{\linewidth}{0.8pt}\\[1.4cm]
+
+    {\Huge \bfseries FormatBench: Empirical Evaluation of File Formats, Partitioning, and Query Optimization in Apache Spark\par}
+    \vspace{0.6cm}
+    {\large \itshape Comparative Storage Footprint, Partition Pruning, Volume Scaling, and Adaptive Query Execution Analysis on NYC TLC Trip Records\par}
+    \vspace{1.8cm}
+
+    {\Large \bfseries Team Members\par}
+    \vspace{0.4cm}
+    \begin{tabular}{clr}
+        \toprule
+        \textbf{S.No.} & \textbf{Student Name} & \textbf{Roll Number} \\
+        \midrule
+        1 & Shivam Yadav & \texttt{CS23B1065} \\
+        2 & Gowrab Sharma & \texttt{AD23B1019} \\
+        3 & Satyam Raja & \texttt{CS23B1064} \\
+        \bottomrule
+    \end{tabular}
+
+    \vfill
+    {\large December 2026\par}
+\end{titlepage}
+
+\section{Motivation and Problem Statement}
+
+Analytical data pipelines built on engines such as Apache Spark frequently ingest operational event logs in row-oriented text formats (e.g., CSV) and rely on conservative engine defaults (\texttt{spark.sql.shuffle.partitions = 200}) or unverified directory partitioning schemes. While convenient at ingestion time, retaining row-oriented layouts forces distributed engines to scan and parse every byte of unused attributes, inflating disk footprints and CPU deserialization overhead. Conversely, overly fine-grained partitioning can introduce small-file metadata and scheduling bottlenecks that degrade full-table aggregations.
+
+\paragraph{Proposed Idea.} We propose \textbf{FormatBench}, a reproducible empirical benchmarking study built on \textbf{Apache Spark SQL (PySpark)}. Using multi-million-row real-world \textbf{NYC TLC Yellow Taxi Trip Records} across progressive volume slices, FormatBench isolates and quantifies the trade-offs across serialization formats (CSV, Parquet, ORC), Hive-style partitioning granularity, and Adaptive Query Execution (AQE) settings on commodity multi-core hardware.
+
+\section{Project Objectives and Research Questions}
+
+Our study is structured to answer four concrete systems questions:
+\begin{enumerate}[leftmargin=1.5em, itemsep=3pt]
+    \item \textbf{Storage \& Format Efficiency:} How do CSV, Parquet, and ORC compare in on-disk storage footprint, write throughput, and query latency across scan, group-by, star-join, and Top-$N$ workloads?
+    \item \textbf{Partitioning Trade-off:} When does daily Hive-style partitioning improve query latency via partition pruning, and when does small-file scheduling overhead hurt full-scan performance?
+    \item \textbf{Adaptive Query Execution \& Shuffle Tuning:} How much execution latency is saved by enabling AQE and sizing \texttt{spark.sql.shuffle.partitions} to match analytical working sets?
+    \item \textbf{Volume Scaling:} As input volume scales from 1 month ($\approx 2.96\text{M}$ rows) to 3 months ($\approx 9.55\text{M}$ rows), how do the latency curves of row-oriented, columnar, and partitioned layouts diverge?
+\end{enumerate}
+
+\section{Proposed Dataset}
+
+We use the public \textbf{NYC TLC Yellow Taxi Trip Records} (January--March 2024) paired with the official \textbf{Taxi Zone Lookup} dimension table (\texttt{taxi\_zone\_lookup.csv}, 265 zones). After schema selection and temporal validation (retaining 11 columns including derived \texttt{pickup\_date}), dataset dimensions are summarized in Table~\ref{tab:proposal_dataset}.
+
+\begin{table}[h]
+\centering
+\caption{NYC TLC Yellow Taxi Dataset Slices}
+\label{tab:proposal_dataset}
+\begin{tabular}{llr}
+\toprule
+\textbf{Property} & \textbf{1-Month Slice (\texttt{1m})} & \textbf{3-Month Slice (\texttt{3m})} \\
+\midrule
+Cleaned Trip Records & 2,964,609 & 9,554,759 \\
+Raw Parquet Size & 50.0 MB & 160.4 MB \\
+Daily Partitions (\texttt{pickup\_date}) & 32 & 92 \\
+Zone Lookup Dimension & 265 Zones & 265 Zones \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Proposed Architecture and Methodology}
+
+All experiments are executed in PySpark (\texttt{local[*]}, 4\,GB driver memory) across four stages:
+\begin{enumerate}[leftmargin=1.5em, itemsep=3pt]
+    \item \textbf{Ingestion and Format Materialization:} Materialize identical cleaned slices into \texttt{csv}, \texttt{parquet} (Snappy), \texttt{orc} (Snappy), and daily-partitioned \texttt{parquet\_partitioned}, recording disk footprints (MB) and write times.
+    \item \textbf{Analytical Workload Suite (Q1--Q4):} Execute four representative queries: \texttt{Q1\_Scan\_Filter} (distance filter + aggregation), \texttt{Q2\_GroupBy\_Hourly} (hourly demand + tip ratio), \texttt{Q3\_Star\_Join} (two-way join with zone lookup), and \texttt{Q4\_Window\_TopN} (7-day selective window ranking top 10 pickup zones). Each query runs 1 warm-up pass followed by 3 timed repeats with cache clearing.
+    \item \textbf{AQE \& Shuffle Partition Ablation:} Evaluate \texttt{Q2} and \texttt{Q3} across \texttt{spark.sql.adaptive.enabled} $\in \{\text{False}, \text{True}\}$ and \texttt{spark.sql.shuffle.partitions} $\in \{16, 64, 200\}$.
+    \item \textbf{Scaling and Visualization:} Compare \texttt{1m} vs.\ \texttt{3m} execution curves and export CSV benchmark tables and Matplotlib/Seaborn figures.
+\end{enumerate}
+
+\section{Technology Stack}
+
+\begin{itemize}[leftmargin=1.5em, itemsep=2pt]
+    \item \textbf{Distributed Processing Engine:} Apache Spark 4.3.0 (PySpark SQL \& Catalyst Optimizer) on OpenJDK 17.
+    \item \textbf{Storage \& Serialization:} PyArrow 26.0.1, Apache Parquet, Apache ORC, CSV (Snappy compression).
+    \item \textbf{Analysis \& Plotting:} Python 3.12, Pandas, Matplotlib, Seaborn.
+\end{itemize}
+
+\section{Expected Outcomes, Scope, and Deliverables}
+
+\paragraph{Expected Outcomes.} Columnar Parquet and ORC are expected to cut disk footprint by $50\%$--$80\%$ and outperform CSV by an order of magnitude across analytical queries, while revealing concrete trade-offs between selective partition pruning and small-file overhead under daily partitioning.
+\paragraph{Scope and Limitations.} Experiments run in single-machine multi-core \texttt{local[*]} mode, isolating CPU serialization, compression, and Catalyst/AQE scheduling without multi-node network variability.
+\paragraph{Deliverables.} Reproducible Python benchmarking scripts (\texttt{src/}), quantitative benchmark CSVs (\texttt{results/}), publication-style plots (\texttt{results/plots/}), and an arXiv-style final report (\texttt{FormatBench\_Report.tex}), hosted at \url{https://github.com/Gowravsharma/FormatBench}.
+
+\end{document}

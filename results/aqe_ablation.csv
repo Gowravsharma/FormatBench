@@ -1,0 +1,13 @@
+slice,aqe_enabled,shuffle_partitions,query,mean_sec,std_sec,min_sec
+3m,False,16,Q2_GroupBy_Hourly,1.0007,0.2307,0.8542
+3m,False,16,Q3_Star_Join,1.0258,0.025,1.0012
+3m,False,64,Q2_GroupBy_Hourly,1.1403,0.1349,1.0002
+3m,False,64,Q3_Star_Join,1.2434,0.0987,1.1567
+3m,False,200,Q2_GroupBy_Hourly,1.275,0.0383,1.2481
+3m,False,200,Q3_Star_Join,1.4805,0.1047,1.3949
+3m,True,16,Q2_GroupBy_Hourly,0.7312,0.0439,0.6816
+3m,True,16,Q3_Star_Join,0.9567,0.042,0.9322
+3m,True,64,Q2_GroupBy_Hourly,1.0174,0.1314,0.8755
+3m,True,64,Q3_Star_Join,1.1425,0.0411,1.0991
+3m,True,200,Q2_GroupBy_Hourly,1.1438,0.0501,1.0993
+3m,True,200,Q3_Star_Join,1.2295,0.1183,1.1493

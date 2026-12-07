@@ -1,0 +1,9 @@
+slice,rows,format,size_mb,write_sec
+1m,2964609,csv,281.06,10.477
+1m,2964609,parquet,57.04,3.635
+1m,2964609,orc,133.89,3.677
+1m,2964609,parquet_partitioned,59.36,1.09
+3m,9554759,csv,905.43,32.8
+3m,9554759,parquet,183.35,11.049
+3m,9554759,orc,431.16,11.239
+3m,9554759,parquet_partitioned,190.62,3.19

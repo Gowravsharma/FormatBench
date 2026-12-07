@@ -1,0 +1,12 @@
+.venv/
+data/
+hadoop/
+results/.mpl/
+__pycache__/
+*.pyc
+*.pdf
+report_req.txt
+*.aux
+*.log
+*.out
+*.toc

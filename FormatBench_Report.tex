@@ -1,0 +1,332 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[margin=0.9in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{microtype}
+\usepackage{enumitem}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{fancyhdr}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!55!black,
+    citecolor=blue!55!black,
+    urlcolor=blue!55!black,
+    pdftitle={FormatBench: Empirical Evaluation of File Formats, Partitioning, and Adaptive Query Execution in Apache Spark},
+    pdfauthor={Shivam Yadav, Gowrab Sharma, Satyam Raja}
+}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\textit{FormatBench: Storage Layout and Query Optimization in Apache Spark}}
+\fancyhead[R]{\small\textit{IIIT Raichur --- BDA}}
+\fancyfoot[C]{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\captionsetup{font=small, labelfont=bf}
+
+\begin{document}
+
+% --- arXiv-style Title Block ---
+\begin{center}
+    \rule{\linewidth}{1.6pt}\\[0.4cm]
+    {\LARGE \bfseries FormatBench: Empirical Evaluation of File Formats, Partitioning Granularity, and Adaptive Query Execution in Apache Spark\par}
+    \vspace{0.25cm}
+    \rule{\linewidth}{0.8pt}\\[0.4cm]
+
+    {\large
+        Shivam Yadav\textsuperscript{1} (\texttt{CS23B1065}) \quad
+        Gowrab Sharma\textsuperscript{2} (\texttt{AD23B1019}) \quad
+        Satyam Raja\textsuperscript{1} (\texttt{CS23B1064})
+    }\\[0.25cm]
+    {\small
+        \textsuperscript{1}Department of Computer Science and Engineering, Indian Institute of Information Technology, Raichur\\
+        \textsuperscript{2}Department of Artificial Intelligence and Data Science, Indian Institute of Information Technology, Raichur\\
+        \textit{Course: Big Data Analytics (BDA) \quad | \quad December 2026}
+    }
+\end{center}
+\vspace{0.2cm}
+
+\begin{abstract}
+Analytical query engines such as Apache Spark rely heavily on underlying storage layouts and runtime execution parameters, yet data engineering pipelines frequently ingest raw row-oriented interchange formats (CSV) and retain conservative engine defaults (\texttt{spark.sql.shuffle.partitions = 200}). In this paper, we present \textbf{FormatBench}, a reproducible empirical study quantifying the storage, I/O, and latency consequences of file format selection, Hive-style partitioning granularity, and Adaptive Query Execution (AQE) across multi-million-row real-world datasets. Using two volume slices of the 2024 NYC TLC Yellow Taxi trip records---1 month ($2.96\text{M}$ rows) and 3 months ($9.55\text{M}$ rows)---materialized identically into CSV, Parquet, ORC, and daily-partitioned Parquet, we evaluate four representative analytical workloads spanning full-scan filtering, hourly group-by aggregation, multi-way star-schema joins, and selective 7-day window Top-$N$ queries in Apache Spark~4.3.0 (\texttt{local[*]}). At $9.55\text{M}$ rows, columnar Parquet reduces on-disk footprint by $79.7\%$ ($4.94\times$ smaller than CSV: $183.35\,\text{MB}$ vs.\ $905.43\,\text{MB}$), while Parquet and ORC accelerate analytical queries by $12.2\times$--$49.1\times$ ($0.76\text{s}$--$3.25\text{s}$ vs.\ $33.82\text{s}$--$39.88\text{s}$). Crucially, our experiments reveal a non-obvious \emph{over-partitioning penalty}: daily partitioning (92 partitions) improves selective 7-day window execution by $7.5\%$ over unpartitioned Parquet ($0.884\text{s}$ vs.\ $0.955\text{s}$), but degrades full-scan queries by $1.59\times$--$3.27\times$ due to small-file metadata and task-scheduling overhead. Finally, enabling AQE and sizing shuffle partitions to the working set ($16$ partitions) achieves an additional $1.55\times$--$1.74\times$ speedup over unoptimized defaults.
+
+\vspace{0.15cm}
+\noindent\textbf{Keywords:} Apache Spark, Columnar Storage, Parquet, ORC, Partition Pruning, Adaptive Query Execution, Empirical Benchmarking.
+
+\vspace{0.1cm}
+\noindent\textbf{Code Availability:} All benchmarking scripts, result CSVs, and plotting code are publicly available at \url{https://github.com/Gowravsharma/FormatBench}.
+\end{abstract}
+
+\section{Introduction and Problem Statement}
+
+Data lakes routinely ingest operational event logs, telemetry, and transaction tables in text-based formats such as Comma-Separated Values (CSV) or JSON before exposing them to distributed SQL engines like Apache Spark~\cite{zaharia2016apache}. While human-readable interchange formats simplify initial ingestion, retaining them as the analytical storage layer introduces substantial hidden overhead: every analytical query must read and tokenize every byte of every column from disk, even when the query projects only two or three fields. At the same time, practitioners frequently adopt aggressive directory partitioning (such as daily partitions on moderate-volume tables) or leave query-engine settings at cluster-scale defaults (\texttt{spark.sql.shuffle.partitions = 200}), inadvertently trading one bottleneck for another.
+
+Understanding the exact magnitude of these design choices requires isolating and measuring them on real, skewed, multi-million-row datasets rather than relying on rules of thumb. If an unoptimized storage layout increases disk footprint by nearly $5\times$ and query latency by more than an order of magnitude, the resulting cost manifests directly as wasted cloud object-storage capacity, saturated memory buffers, prolonged batch windows, and degraded interactive analytics. Conversely, blindly applying optimizations such as fine-grained partitioning without accounting for file-size distributions can harm general-purpose aggregations.
+
+\paragraph{Problem Statement.} Given an identical analytical workload suite and fixed multi-core compute resources, how do storage serialization format (CSV, Parquet, ORC), directory partitioning granularity (unpartitioned vs.\ daily-partitioned), dataset scale, and runtime Adaptive Query Execution (AQE) settings interact to determine disk efficiency and end-to-end query latency in Apache Spark?
+
+To answer this systematically, we structure \textbf{FormatBench} around four concrete research questions:
+\begin{itemize}[leftmargin=1.5em, itemsep=2pt]
+    \item \textbf{RQ1 (Format Penalty):} How do row-oriented CSV and columnar Parquet/ORC compare in on-disk footprint, serialization time, and query latency across scan, aggregation, join, and Top-$N$ workloads?
+    \item \textbf{RQ2 (Partitioning Trade-off):} Under what query patterns does daily Hive-style partitioning improve latency via partition pruning, and when does small-file overhead degrade performance relative to unpartitioned layouts?
+    \item \textbf{RQ3 (Runtime Optimization):} How much execution overhead is eliminated by enabling Spark's Adaptive Query Execution (AQE) and tuning \texttt{spark.sql.shuffle.partitions} for mid-sized analytical working sets?
+    \item \textbf{RQ4 (Volume Scaling):} As input row count scales $3.22\times$ from $2.96\text{M}$ to $9.55\text{M}$ records, how do the execution curves of row-oriented, columnar, and over-partitioned layouts diverge?
+\end{itemize}
+
+\section{Background and Related Work}
+
+\subsection{Row-Oriented vs.\ Columnar Storage}
+Row-oriented text formats such as CSV store records sequentially as UTF-8 strings delimited by separators. Consequently, evaluating an aggregate over two numerical attributes requires scanning all columns, locating field boundaries, and parsing ASCII strings into binary numeric types on every read.
+
+Columnar formats---principally \textbf{Apache Parquet}~\cite{parquet} (inspired by Google Dremel's shredded columnar representation~\cite{melnik2010dremel}) and \textbf{Apache ORC}~\cite{orc}---invert this physical layout. Values from the same column are stored contiguously inside row groups (Parquet) or stripes (ORC), enabling three complementary optimizations:
+\begin{enumerate}[leftmargin=1.5em, itemsep=2pt]
+    \item \textbf{Column Projection (Pruning):} Queries read only the byte ranges belonging to referenced columns, skipping irrelevant attributes at the storage layer.
+    \item \textbf{Type-Specific Encoding and Compression:} Homogeneous column runs allow dictionary encoding, Run-Length Encoding (RLE), and bit-packing, followed by lightweight block compression (e.g., Snappy), reducing both disk footprint and I/O bandwidth.
+    \item \textbf{Metadata Statistics and Predicate Pushdown:} Column chunk footers store min/max bounds and null counts, allowing the query engine to skip entire row groups when filter predicates fall outside recorded bounds.
+\end{enumerate}
+
+\subsection{Partitioning Granularity and the Small-Files Problem}
+Hive-style directory partitioning organizes files into subdirectories keyed by column values (e.g., \texttt{pickup\_date=2024-01-08/}). When a query filters on the partition key, Spark's Catalyst Optimizer~\cite{armbrust2015spark} prunes non-matching directories before opening any data files. However, excessive partitioning produces large numbers of small files. Because distributed engines incur per-directory file-listing overhead on the driver and per-file task-scheduling latency on executors, small-file proliferation can erase columnar I/O gains on full-table scans.
+
+\subsection{Spark Catalyst Optimizer and Adaptive Query Execution}
+Spark SQL compiles declarative DataFrame operations into optimized physical plans via the Catalyst Optimizer~\cite{armbrust2015spark}. Starting with Spark~3.x, \textbf{Adaptive Query Execution (AQE)}~\cite{spark_aqe} re-optimizes query plans mid-execution using runtime stage statistics---most notably coalescing sparse post-shuffle partitions to mitigate the overhead of Spark's static default of $200$ shuffle partitions.
+
+\section{System Architecture and Experimental Methodology}
+
+\subsection{Experimental Environment}
+All benchmarks were executed on a single multi-core workstation to isolate storage I/O, deserialization cost, and Catalyst/AQE planning behavior without multi-node network variability:
+\begin{itemize}[leftmargin=1.5em, itemsep=2pt]
+    \item \textbf{Compute Host:} Windows~11, 8 logical CPU cores (\texttt{Intel64 Family 6 Model 140}), Spark \texttt{local[*]} mode.
+    \item \textbf{Execution Stack:} Apache Spark \texttt{4.3.0} (PySpark SQL), OpenJDK \texttt{17.0.21}, Python \texttt{3.12.15}, \texttt{spark.driver.memory = 4g}.
+    \item \textbf{Storage Materialization:} To ensure deterministic single-pass generation across all four layouts without Windows Hadoop file-committer lock artifacts, formats were materialized from cleaned in-memory tables using PyArrow \texttt{26.0.1} with Snappy compression for Parquet and ORC. All analytical reads, schema inference/projection, joins, aggregations, and ablations were executed natively in PySpark SQL.
+\end{itemize}
+
+\subsection{Dataset and Scaling Slices}
+We evaluate on the public \textbf{NYC TLC Yellow Taxi Trip Records} (January--March 2024)~\cite{nyctlc} joined with the official \textbf{Taxi Zone Lookup} dimension table (\texttt{taxi\_zone\_lookup.csv}, $265$ zones across NYC boroughs). From the 19 raw schema columns, we retain 10 core analytical fields (\texttt{tpep\_pickup\_datetime}, \texttt{tpep\_dropoff\_datetime}, \texttt{passenger\_count}, \texttt{trip\_distance}, \texttt{PULocationID}, \texttt{DOLocationID}, \texttt{payment\_type}, \texttt{fare\_amount}, \texttt{tip\_amount}, \texttt{total\_amount}), drop records missing join or timestamp keys, filter timestamps to valid 2024 dates (eliminating 15--19 corrupt historical/future records), and derive \texttt{pickup\_date} as the 11th column. Table~\ref{tab:dataset} summarizes the two dataset slices.
+
+\begin{table}[H]
+\centering
+\caption{Characteristics of the NYC TLC Yellow Taxi dataset slices evaluated in FormatBench.}
+\label{tab:dataset}
+\begin{tabular}{llrrrr}
+\toprule
+\textbf{Slice} & \textbf{Period Covered} & \textbf{Raw Rows} & \textbf{Cleaned Rows} & \textbf{Columns} & \textbf{Daily Partitions} \\
+\midrule
+\texttt{1m} & Jan 2024 & 2,964,624 & 2,964,609 & 11 & 32 \\
+\texttt{3m} & Jan--Mar 2024 & 9,554,778 & 9,554,759 & 11 & 92 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Materialized Storage Layouts}
+For each slice (\texttt{1m} and \texttt{3m}), the identical cleaned table was written to four storage layouts:
+\begin{enumerate}[leftmargin=1.5em, itemsep=2pt]
+    \item \texttt{csv}: Unpartitioned row-oriented CSV with header row (\texttt{inferSchema=true} on read).
+    \item \texttt{parquet}: Single unpartitioned columnar Parquet file with Snappy compression.
+    \item \texttt{orc}: Single unpartitioned columnar ORC file with Snappy compression.
+    \item \texttt{parquet\_partitioned}: Hive-style partitioned Parquet (\texttt{pickup\_date=YYYY-MM-DD/}), yielding $32$ directories for \texttt{1m} and $92$ directories for \texttt{3m}.
+\end{enumerate}
+
+\subsection{Analytical Workload Suite}
+Four workloads were designed to stress distinct execution primitives in Spark SQL:
+\begin{itemize}[leftmargin=1.5em, itemsep=3pt]
+    \item \textbf{Q1\_Scan\_Filter (Projection \& Predicate Pushdown):} Filters \texttt{trip\_distance > 5.0} and computes \texttt{COUNT(*)}, \texttt{SUM(total\_amount)}, and \texttt{AVG(fare\_amount)}. Only 3 of 11 columns are needed.
+    \item \textbf{Q2\_GroupBy\_Hourly (Hash Aggregation):} Filters \texttt{fare\_amount > 0}, extracts pickup hour via \texttt{HOUR(tpep\_pickup\_datetime)}, and groups by \texttt{(pickup\_hour, payment\_type)} to compute trip counts and mean tip ratio (\texttt{tip\_amount / fare\_amount}).
+    \item \textbf{Q3\_Star\_Join (Multi-Way Broadcast/Shuffle Join):} Performs a two-way star join between trips and \texttt{taxi\_zone\_lookup} on both \texttt{PULocationID} and \texttt{DOLocationID}, aggregates trip count and total revenue by \texttt{(PU\_Borough, DO\_Borough)}, and returns the top 15 inter-borough corridors.
+    \item \textbf{Q4\_Window\_TopN (Partition Pruning \& Top-$N$):} Filters a selective 7-day window (\texttt{2024-01-08} $\le$ \texttt{pickup\_date} $\le$ \texttt{2024-01-14}), aggregates revenue and trip count by \texttt{PULocationID}, and selects the top 10 zones by revenue.
+\end{itemize}
+
+\subsection{Timing Protocol and AQE Ablation Matrix}
+To avoid cold-JVM bias and inter-query caching artifacts, \texttt{spark.catalog.clearCache()} was invoked prior to every execution. Each $(\text{slice}, \text{format}, \text{query})$ configuration underwent $1$ warm-up execution (discarded) followed by $3$ timed repetitions via \texttt{collect()}, reporting arithmetic mean, sample standard deviation, and minimum latency.
+
+For the runtime optimization study (\textbf{RQ3}), we evaluated \texttt{Q2\_GroupBy\_Hourly} and \texttt{Q3\_Star\_Join} on the \texttt{3m} unpartitioned Parquet table across a $2 \times 3$ factorial grid varying \texttt{spark.sql.adaptive.enabled} $\in \{\text{False}, \text{True}\}$ and \texttt{spark.sql.shuffle.partitions} $\in \{16, 64, 200\}$.
+
+\section{Experimental Results and Analysis}
+
+\subsection{Storage Footprint and Write Performance (RQ1)}
+Table~\ref{tab:storage} and Figure~\ref{fig:storage} report the exact on-disk footprint and materialization time across all layouts and both dataset slices.
+
+\begin{table}[H]
+\centering
+\caption{On-disk storage footprint, compression savings relative to CSV, and materialization time.}
+\label{tab:storage}
+\begin{tabular}{llrrrr}
+\toprule
+\textbf{Slice} & \textbf{Storage Layout} & \textbf{Size (MB)} & \textbf{Ratio vs.\ CSV} & \textbf{Space Saved (\%)} & \textbf{Write Time (s)} \\
+\midrule
+\texttt{1m} & \texttt{csv} & 281.06 & $1.00\times$ & 0.0\% & 10.48 \\
+\texttt{1m} & \texttt{orc} & 133.89 & $2.10\times$ & 52.4\% & 3.68 \\
+\texttt{1m} & \texttt{parquet} & \textbf{57.04} & $\mathbf{4.93\times}$ & \textbf{79.7\%} & 3.64 \\
+\texttt{1m} & \texttt{parquet\_partitioned} & 59.36 & $4.73\times$ & 78.9\% & \textbf{1.09} \\
+\midrule
+\texttt{3m} & \texttt{csv} & 905.43 & $1.00\times$ & 0.0\% & 32.80 \\
+\texttt{3m} & \texttt{orc} & 431.16 & $2.10\times$ & 52.4\% & 11.24 \\
+\texttt{3m} & \texttt{parquet} & \textbf{183.35} & $\mathbf{4.94\times}$ & \textbf{79.7\%} & 11.05 \\
+\texttt{3m} & \texttt{parquet\_partitioned} & 190.62 & $4.75\times$ & 78.9\% & \textbf{3.19} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.82\linewidth]{results/plots/fig1_storage_footprint.png}
+    \caption{On-disk storage footprint (MB) across CSV, Parquet, ORC, and daily-partitioned Parquet for the \texttt{1m} ($2.96\text{M}$ rows) and \texttt{3m} ($9.55\text{M}$ rows) NYC Taxi slices.}
+    \label{fig:storage}
+\end{figure}
+
+Unpartitioned \textbf{Parquet achieves the smallest footprint} in both slices ($57.04\,\text{MB}$ at \texttt{1m}; $183.35\,\text{MB}$ at \texttt{3m}), delivering a consistent \textbf{79.7\% disk reduction} ($4.94\times$ smaller than CSV's $905.43\,\text{MB}$). Daily-partitioned Parquet adds only a $4.0\%$ metadata/header overhead ($190.62\,\text{MB}$ vs.\ $183.35\,\text{MB}$) because the partition column (\texttt{pickup\_date}) is omitted from individual data files and encoded into directory paths, and writes $3.46\times$ faster ($3.19\text{s}$) via PyArrow dataset streaming. Under PyArrow's default Snappy ORC configuration, ORC compresses the same dataset to $431.16\,\text{MB}$ ($52.4\%$ savings vs.\ CSV, $2.35\times$ larger than Parquet), reflecting Parquet's tighter dictionary and bit-packed integer encoding on low-cardinality categorical IDs (\texttt{PULocationID}, \texttt{DOLocationID}, \texttt{payment\_type}).
+
+\subsection{Analytical Query Latency and the Over-Partitioning Paradox (RQ1 \& RQ2)}
+Table~\ref{tab:queries} presents mean execution latency and standard deviation across all 32 $(\text{slice}, \text{format}, \text{query})$ combinations, and Figure~\ref{fig:latency} highlights the \texttt{3m} results both against the CSV baseline and within the zoomed $0$--$6\,\text{s}$ columnar regime.
+
+\begin{table}[H]
+\centering
+\caption{Analytical query latency ($\text{mean} \pm \text{std}$ in seconds over 3 runs) across storage layouts and slices, with speedup relative to CSV on \texttt{3m}.}
+\label{tab:queries}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llrrrrr}
+\toprule
+\textbf{Slice} & \textbf{Query} & \textbf{\texttt{csv} (s)} & \textbf{\texttt{parquet} (s)} & \textbf{\texttt{orc} (s)} & \textbf{\texttt{parquet\_part} (s)} & \textbf{Best Speedup vs.\ CSV} \\
+\midrule
+\texttt{1m} & \texttt{Q1\_Scan\_Filter} & $11.900 \pm 0.337$ & $0.921 \pm 0.081$ & $\mathbf{0.845 \pm 0.035}$ & $1.207 \pm 0.157$ & $14.1\times$ (\texttt{orc}) \\
+\texttt{1m} & \texttt{Q2\_GroupBy\_Hourly} & $13.134 \pm 0.082$ & $\mathbf{1.716 \pm 0.317}$ & $1.793 \pm 0.009$ & $1.837 \pm 0.118$ & $7.7\times$ (\texttt{parquet}) \\
+\texttt{1m} & \texttt{Q3\_Star\_Join} & $13.804 \pm 0.141$ & $2.440 \pm 0.223$ & $2.543 \pm 0.194$ & $\mathbf{2.091 \pm 0.099}$ & $6.6\times$ (\texttt{parquet\_part}) \\
+\texttt{1m} & \texttt{Q4\_Window\_TopN} & $12.890 \pm 0.366$ & $1.203 \pm 0.110$ & $\mathbf{0.932 \pm 0.068}$ & $1.290 \pm 0.264$ & $13.8\times$ (\texttt{orc}) \\
+\midrule
+\texttt{3m} & \texttt{Q1\_Scan\_Filter} & $33.825 \pm 0.281$ & $\mathbf{0.761 \pm 0.017}$ & $0.927 \pm 0.090$ & $2.486 \pm 0.420$ & $\mathbf{44.5\times}$ (\texttt{parquet}) \\
+\texttt{3m} & \texttt{Q2\_GroupBy\_Hourly} & $38.184 \pm 0.430$ & $2.385 \pm 0.194$ & $\mathbf{2.271 \pm 0.050}$ & $4.935 \pm 0.518$ & $\mathbf{16.8\times}$ (\texttt{orc}) \\
+\texttt{3m} & \texttt{Q3\_Star\_Join} & $39.784 \pm 0.639$ & $3.254 \pm 0.105$ & $\mathbf{2.530 \pm 0.025}$ & $5.158 \pm 3.439$ & $\mathbf{15.7\times}$ (\texttt{orc}) \\
+\texttt{3m} & \texttt{Q4\_Window\_TopN} & $39.879 \pm 0.711$ & $0.955 \pm 0.012$ & $\mathbf{0.812 \pm 0.025}$ & $0.884 \pm 0.090$ & $\mathbf{49.1\times}$ (\texttt{orc}) \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\linewidth]{results/plots/fig2_query_latency_by_format.png}
+    \caption{Query latency across formats on the \texttt{3m} slice ($9.55\text{M}$ rows): (a) full scale illustrating the $12.2\times$--$49.1\times$ CSV penalty; (b) zoomed $0$--$6\,\text{s}$ view isolating Parquet, ORC, and daily-partitioned Parquet.}
+    \label{fig:latency}
+\end{figure}
+
+Three clear empirical patterns emerge from Table~\ref{tab:queries} and Figure~\ref{fig:latency}:
+\begin{enumerate}[leftmargin=1.5em, itemsep=3pt]
+    \item \textbf{The CSV Parsing and Scan Bottleneck:} Across all four workloads at $9.55\text{M}$ rows, CSV requires $33.82\text{s}$--$39.88\text{s}$. Unpartitioned Parquet and ORC complete the exact same queries in $0.76\text{s}$--$3.25\text{s}$, yielding \textbf{$44.5\times$ speedup} on \texttt{Q1\_Scan\_Filter} (Parquet), \textbf{$16.8\times$} on \texttt{Q2\_GroupBy\_Hourly} (ORC), \textbf{$15.7\times$} on \texttt{Q3\_Star\_Join} (ORC), and \textbf{$49.1\times$} on \texttt{Q4\_Window\_TopN} (ORC). Beyond disk savings, columnar projection prevents Spark from parsing unused string timestamps and floating-point fields.
+    \item \textbf{Parquet vs.\ ORC Workload Affinity:} While Parquet wins on disk footprint and simple scan-filter aggregation (\texttt{Q1}: $0.761\text{s}$ vs.\ $0.927\text{s}$), ORC consistently edges out unpartitioned Parquet on heavier group-by, join, and selective filter queries at $9.55\text{M}$ rows (\texttt{Q2}: $2.271\text{s}$ vs.\ $2.385\text{s}$; \texttt{Q3}: $2.530\text{s}$ vs.\ $3.254\text{s}$; \texttt{Q4}: $0.812\text{s}$ vs.\ $0.955\text{s}$) with tighter run-to-run variance ($\text{std} \le 0.050\text{s}$ on \texttt{Q2}--\texttt{Q4}).
+    \item \textbf{The Daily Over-Partitioning Penalty (RQ2):} On \texttt{Q4\_Window\_TopN}, which filters a 7-day range (\texttt{2024-01-08} to \texttt{2024-01-14}), directory partition pruning reduces \texttt{parquet\_partitioned} execution from $0.955\text{s}$ to $0.884\text{s}$ ($7.5\%$ faster than unpartitioned Parquet, and $45.1\times$ faster than CSV). However, on full-scan workloads \texttt{Q1}--\texttt{Q3}, daily partitioning \emph{degrades} performance by \textbf{$3.27\times$ on \texttt{Q1}} ($2.486\text{s}$ vs.\ $0.761\text{s}$), \textbf{$2.07\times$ on \texttt{Q2}} ($4.935\text{s}$ vs.\ $2.385\text{s}$), and \textbf{$1.59\times$ on \texttt{Q3}} ($5.158\text{s}$ vs.\ $3.254\text{s}$, with variance spiking to $\pm 3.439\text{s}$). Splitting $190.62\,\text{MB}$ across $92$ daily directories yields an average partition file size of only $\approx 2.07\,\text{MB}$, forcing Spark to spend substantial wall-clock time on file listing, Parquet footer reads, and task scheduling rather than vectorized column scanning.
+\end{enumerate}
+
+\subsection{Data-Size Scaling Behavior (RQ4)}
+Figure~\ref{fig:scaling} plots execution latency as input volume grows $3.22\times$ from \texttt{1m} ($2.96\text{M}$ rows) to \texttt{3m} ($9.55\text{M}$ rows).
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\linewidth]{results/plots/fig3_scaling_curves.png}
+    \caption{Query latency scaling from \texttt{1m} ($2.96\text{M}$ rows) to \texttt{3m} ($9.55\text{M}$ rows) for (left) \texttt{Q1\_Scan\_Filter} and (right) \texttt{Q3\_Star\_Join}.}
+    \label{fig:scaling}
+\end{figure}
+
+CSV exhibits near-linear scaling proportional to row growth across every query: $+2.84\times$ on \texttt{Q1} ($11.90\text{s} \to 33.82\text{s}$), $+2.91\times$ on \texttt{Q2} ($13.13\text{s} \to 38.18\text{s}$), $+2.88\times$ on \texttt{Q3} ($13.80\text{s} \to 39.78\text{s}$), and $+3.09\times$ on \texttt{Q4} ($12.89\text{s} \to 39.88\text{s}$). Because CSV parsing is CPU-bound per byte, the absolute latency penalty widens rapidly with dataset size. By contrast, unpartitioned Parquet and ORC scale sub-linearly ($0.79\times$--$1.39\times$ across all four queries), remaining near fixed Spark driver/stage scheduling latency ($\sim 0.8$--$3.3\text{s}$). Meanwhile, \texttt{parquet\_partitioned} scales $2.06\times$--$2.69\times$ on full scans \texttt{Q1}--\texttt{Q3} because daily directory count grows alongside data duration ($32 \to 92$ partitions).
+
+\subsection{Adaptive Query Execution and Shuffle Partition Tuning (RQ3)}
+Table~\ref{tab:aqe} and Figure~\ref{fig:aqe} evaluate the joint effect of AQE and \texttt{spark.sql.shuffle.partitions} on \texttt{3m} unpartitioned Parquet.
+
+\begin{table}[H]
+\centering
+\caption{Impact of AQE and \texttt{spark.sql.shuffle.partitions} on \texttt{3m} Parquet ($\text{mean} \pm \text{std}$ in seconds).}
+\label{tab:aqe}
+\begin{tabular}{rrrrr}
+\toprule
+\textbf{AQE Enabled} & \textbf{Shuffle Partitions} & \textbf{\texttt{Q2\_GroupBy\_Hourly} (s)} & \textbf{\texttt{Q3\_Star\_Join} (s)} & \textbf{AQE Speedup (\texttt{Q2} / \texttt{Q3})} \\
+\midrule
+False & 16 & $1.001 \pm 0.231$ & $1.026 \pm 0.025$ & --- \\
+False & 64 & $1.140 \pm 0.135$ & $1.243 \pm 0.099$ & --- \\
+False & 200 \textit{(default)} & $1.275 \pm 0.038$ & $1.481 \pm 0.105$ & --- \\
+\midrule
+True & 16 & $\mathbf{0.731 \pm 0.044}$ & $\mathbf{0.957 \pm 0.042}$ & $+26.9\%$ / $+6.7\%$ \\
+True & 64 & $1.017 \pm 0.131$ & $1.143 \pm 0.041$ & $+10.8\%$ / $+8.1\%$ \\
+True & 200 \textit{(default)} & $1.144 \pm 0.050$ & $1.230 \pm 0.118$ & $+10.3\%$ / $+17.0\%$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\linewidth]{results/plots/fig4_aqe_shuffle_ablation.png}
+    \caption{AQE and \texttt{spark.sql.shuffle.partitions} ablation on the \texttt{3m} Parquet dataset for (left) \texttt{Q2\_GroupBy\_Hourly} and (right) \texttt{Q3\_Star\_Join}.}
+    \label{fig:aqe}
+\end{figure}
+
+Two complementary effects govern runtime in Table~\ref{tab:aqe}:
+\begin{enumerate}[leftmargin=1.5em, itemsep=2pt]
+    \item \textbf{Task Scheduling Overhead of Default Shuffle Partitions:} Spark's static default (\texttt{200} partitions) spawns 200 reduce tasks for an aggregated intermediate output of just a few hundred groups (hour $\times$ payment type or borough pairs). Reducing \texttt{shuffle.partitions} from $200$ to $16$ eliminates empty-task scheduling overhead even with AQE disabled ($1.275\text{s} \to 1.001\text{s}$ on \texttt{Q2}; $1.481\text{s} \to 1.026\text{s}$ on \texttt{Q3}).
+    \item \textbf{Consistent Gains from AQE:} Enabling AQE lowers execution time across all six query-partition pairs---cutting \texttt{Q2} by $26.9\%$ at $16$ partitions and \texttt{Q3} by $17.0\%$ at $200$ partitions through runtime shuffle-partition coalescing. Combining AQE with right-sized shuffle partitions ($16$) yields an overall \textbf{$1.74\times$ speedup on \texttt{Q2}} ($1.275\text{s} \to 0.731\text{s}$, $-42.7\%$) and \textbf{$1.55\times$ speedup on \texttt{Q3}} ($1.481\text{s} \to 0.957\text{s}$, $-35.4\%$) relative to Spark's unoptimized $200$-partition baseline.
+\end{enumerate}
+
+\section{Threats to Validity and Limitations}
+
+\begin{itemize}[leftmargin=1.5em, itemsep=2pt]
+    \item \textbf{Single-Node Local Execution:} Benchmarks were run in Spark \texttt{local[*]} mode on a single SSD-backed workstation. While this cleanly isolates CPU deserialization, columnar encoding, and Catalyst/AQE scheduling overhead, distributed clusters reading from remote object stores (S3/HDFS) incur higher network latency per file open---meaning both the CSV bandwidth penalty and the daily over-partitioning listing penalty would likely be even larger in cloud deployments.
+    \item \textbf{Single-File Unpartitioned Materialization:} PyArrow wrote unpartitioned Parquet and ORC as single contiguous files rather than multi-part Spark outputs; in multi-terabyte clusters, tables must be split into $\sim 128$--$512\,\text{MB}$ row-group blocks to preserve parallel scan splits.
+    \item \textbf{Fixed Compression Codec:} Both Parquet and ORC used Snappy compression; evaluating Zstandard (\texttt{zstd}) vs.\ Snappy would illuminate higher-ratio archival trade-offs.
+\end{itemize}
+
+\section{Conclusion and Future Work}
+
+Through \textbf{FormatBench}, we empirically quantified how storage serialization, partitioning granularity, and Spark runtime configuration interact on $9.55\text{M}$ real-world transportation records. Our findings yield three actionable engineering guidelines:
+\begin{enumerate}[leftmargin=1.5em, itemsep=2pt]
+    \item \textbf{Eliminate Row-Oriented Formats from Analytical Layers:} Converting raw CSV to Parquet or ORC reduces storage by $52.4\%$--$79.7\%$ ($2.10\times$--$4.94\times$) and accelerates analytical queries by $12.2\times$--$49.1\times$, preventing linear latency growth as tables scale.
+    \item \textbf{Match Partition Granularity to File-Size Budgets:} Partitioning by day improved selective 7-day queries (\texttt{Q4}: $0.884\text{s}$ vs.\ $0.955\text{s}$) but degraded full-table scans (\texttt{Q1}--\texttt{Q3}) by $1.59\times$--$3.27\times$ due to $\sim 2\,\text{MB}$ small files. Partition keys should keep individual files at tens to hundreds of megabytes (e.g., monthly rather than daily partitioning at $\sim 60\,\text{MB/month}$ scale).
+    \item \textbf{Enable AQE and Right-Size Shuffle Partitions:} Pairing AQE with data-proportional \texttt{shuffle.partitions} ($16$ vs.\ $200$) removes up to $42.7\%$ of aggregation and join overhead.
+\end{enumerate}
+
+\paragraph{Future Work.} Natural extensions of this work include: (i) evaluating coarser monthly partitioning (\texttt{year\_month}) alongside open lakehouse table formats (\textbf{Apache Iceberg} and \textbf{Delta Lake}) with automated small-file compaction and Z-ordering; (ii) scaling experiments to a containerized multi-worker Spark cluster ($1$--$4$ workers) to quantify network shuffle and broadcast-join thresholds; and (iii) extending the dataset horizon to $12$--$24$ months ($35\text{M}$+ rows) to characterize memory spill-to-disk behavior under constrained executor RAM.
+
+\begin{thebibliography}{9}
+
+\bibitem{zaharia2016apache}
+M.~Zaharia, R.~S.~Xin, P.~Wendell, T.~Das, M.~Armbrust, A.~Dave, X.~Meng, J.~Rosen, S.~Venkataraman, M.~J.~Franklin, A.~Ghodsi, J.~Gonzalez, S.~Shenker, and I.~Stoica.
+\newblock Apache Spark: A unified engine for big data processing.
+\newblock {\em Communications of the ACM}, 59(11):56--65, 2016.
+
+\bibitem{armbrust2015spark}
+M.~Armbrust, R.~S.~Xin, C.~Lian, Y.~Huai, D.~Liu, J.~K.~Bradley, X.~Meng, T.~Kaftan, M.~J.~Franklin, A.~Ghodsi, and M.~Zaharia.
+\newblock Spark SQL: Relational data processing in Spark.
+\newblock In {\em Proceedings of the ACM SIGMOD International Conference on Management of Data}, pages 1383--1394, 2015.
+
+\bibitem{melnik2010dremel}
+S.~Melnik, A.~Gubarev, J.~J.~Long, G.~Romer, S.~Shivakumar, M.~Tolton, and T.~Vassilakis.
+\newblock Dremel: Interactive analysis of web-scale datasets.
+\newblock {\em Proceedings of the VLDB Endowment}, 3(1--2):330--339, 2010.
+
+\bibitem{parquet}
+Apache Software Foundation.
+\newblock Apache Parquet File Format Documentation.
+\newblock \url{https://parquet.apache.org/docs/}, 2026.
+
+\bibitem{orc}
+Apache Software Foundation.
+\newblock Apache ORC (Optimized Row Columnar) Specification.
+\newblock \url{https://orc.apache.org/docs/}, 2026.
+
+\bibitem{spark_aqe}
+Apache Software Foundation.
+\newblock Spark SQL Performance Tuning: Adaptive Query Execution.
+\newblock \url{https://spark.apache.org/docs/latest/sql-performance-tuning.html}, 2026.
+
+\bibitem{nyctlc}
+New York City Taxi and Limousine Commission (TLC).
+\newblock TLC Trip Record Data (Yellow Taxi Trip Records, Jan--Mar 2024).
+\newblock \url{https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page}, 2024.
+
+\end{thebibliography}
+
+\end{document}
