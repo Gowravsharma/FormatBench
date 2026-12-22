@@ -12,8 +12,25 @@
 \usepackage{enumitem}
 \usepackage{float}
 \usepackage{caption}
-\usepackage{subcaption}
 \usepackage{fancyhdr}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, positioning}
+\usepackage{listings}
+
+\lstset{
+    basicstyle=\ttfamily\footnotesize,
+    breaklines=true,
+    frame=single,
+    rulecolor=\color{black!20},
+    backgroundcolor=\color{black!3},
+    keywordstyle=\color{blue!60!black}\bfseries,
+    commentstyle=\color{green!40!black}\itshape,
+    columns=fullflexible,
+    xleftmargin=0.6em,
+    xrightmargin=0.6em,
+    aboveskip=6pt,
+    belowskip=6pt
+}
 
 \hypersetup{
     colorlinks=true,
@@ -102,12 +119,53 @@ Spark SQL compiles declarative DataFrame operations into optimized physical plan
 \section{System Architecture and Experimental Methodology}
 
 \subsection{Experimental Environment}
-All benchmarks were executed on a single multi-core workstation to isolate storage I/O, deserialization cost, and Catalyst/AQE planning behavior without multi-node network variability:
+Figure~\ref{fig:arch} illustrates the end-to-end \textbf{FormatBench} architecture. All benchmarks were executed on a single multi-core workstation to isolate storage I/O, deserialization cost, and Catalyst/AQE planning behavior without multi-node network variability:
 \begin{itemize}[leftmargin=1.5em, itemsep=2pt]
     \item \textbf{Compute Host:} Windows~11, 8 logical CPU cores (\texttt{Intel64 Family 6 Model 140}), Spark \texttt{local[*]} mode.
     \item \textbf{Execution Stack:} Apache Spark \texttt{4.3.0} (PySpark SQL), OpenJDK \texttt{17.0.21}, Python \texttt{3.12.15}, \texttt{spark.driver.memory = 4g}.
     \item \textbf{Storage Materialization:} To ensure deterministic single-pass generation across all four layouts without Windows Hadoop file-committer lock artifacts, formats were materialized from cleaned in-memory tables using PyArrow \texttt{26.0.1} with Snappy compression for Parquet and ORC. All analytical reads, schema inference/projection, joins, aggregations, and ablations were executed natively in PySpark SQL.
 \end{itemize}
+
+\begin{figure}[H]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[
+    node distance=0.8cm and 0.9cm,
+    box/.style={
+        rectangle, rounded corners=3pt, draw=blue!55!black, thick,
+        fill=blue!4, text width=3.1cm, align=center, minimum height=1.25cm,
+        font=\small
+    },
+    subbox/.style={
+        rectangle, rounded corners=2pt, draw=black!50,
+        fill=black!3, text width=2.45cm, align=center, minimum height=0.6cm,
+        font=\scriptsize\ttfamily
+    },
+    arr/.style={-{Stealth[length=2.5mm]}, thick, draw=black!65}
+]
+    \node[box] (raw) {\textbf{Raw Dataset}\\NYC TLC 2024\\(Jan--Mar, 9.55M rows)\\+ 265 Taxi Zones};
+    \node[box, right=of raw] (mat) {\textbf{PyArrow Pipeline}\\Null/Year Filtering\\11 Columns Derived\\(\texttt{1m} \& \texttt{3m} Slices)};
+    \node[box, right=of mat] (spark) {\textbf{PySpark 4.3.0}\\Catalyst + AQE Engine\\\texttt{local[*]}, 4\,GB RAM\\Q1--Q4 + $2\times 3$ Grid};
+    \node[box, right=of spark] (out) {\textbf{Outputs \& Analysis}\\3 Repeat Timings\\CSVs (\texttt{results/})\\Plots (Figs.\ 1--4)};
+
+    \node[subbox, below=0.45cm of mat, xshift=-0.1cm] (f1) {csv (905.4 MB)};
+    \node[subbox, below=0.12cm of f1] (f2) {orc (431.2 MB)};
+    \node[subbox, below=0.12cm of f2] (f3) {parquet (183.4 MB)};
+    \node[subbox, below=0.12cm of f3] (f4) {parquet\_part (92 dirs)};
+
+    \draw[arr] (raw) -- (mat);
+    \draw[arr] (mat) -- (spark);
+    \draw[arr] (spark) -- (out);
+    \draw[arr, dashed] (mat.south) -- (f1.north);
+    \draw[arr, dashed] (f1.east) -| ([xshift=-0.45cm]spark.south) -- (spark.south);
+    \draw[arr, dashed] (f2.east) -| ([xshift=-0.45cm]spark.south);
+    \draw[arr, dashed] (f3.east) -| ([xshift=-0.45cm]spark.south);
+    \draw[arr, dashed] (f4.east) -| ([xshift=-0.45cm]spark.south);
+\end{tikzpicture}%
+}
+\caption{End-to-end \textbf{FormatBench} experimental pipeline, illustrating dataset cleaning, four-layout materialization (sizes shown for the \texttt{3m} slice), PySpark SQL execution, and artifact collection.}
+\label{fig:arch}
+\end{figure}
 
 \subsection{Dataset and Scaling Slices}
 We evaluate on the public \textbf{NYC TLC Yellow Taxi Trip Records} (January--March 2024)~\cite{nyctlc} joined with the official \textbf{Taxi Zone Lookup} dimension table (\texttt{taxi\_zone\_lookup.csv}, $265$ zones across NYC boroughs). From the 19 raw schema columns, we retain 10 core analytical fields (\texttt{tpep\_pickup\_datetime}, \texttt{tpep\_dropoff\_datetime}, \texttt{passenger\_count}, \texttt{trip\_distance}, \texttt{PULocationID}, \texttt{DOLocationID}, \texttt{payment\_type}, \texttt{fare\_amount}, \texttt{tip\_amount}, \texttt{total\_amount}), drop records missing join or timestamp keys, filter timestamps to valid 2024 dates (eliminating 15--19 corrupt historical/future records), and derive \texttt{pickup\_date} as the 11th column. Table~\ref{tab:dataset} summarizes the two dataset slices.
@@ -136,13 +194,37 @@ For each slice (\texttt{1m} and \texttt{3m}), the identical cleaned table was wr
 \end{enumerate}
 
 \subsection{Analytical Workload Suite}
-Four workloads were designed to stress distinct execution primitives in Spark SQL:
+Four workloads were designed to stress distinct execution primitives in Spark SQL (equivalent relational SQL shown below for reproducibility):
 \begin{itemize}[leftmargin=1.5em, itemsep=3pt]
-    \item \textbf{Q1\_Scan\_Filter (Projection \& Predicate Pushdown):} Filters \texttt{trip\_distance > 5.0} and computes \texttt{COUNT(*)}, \texttt{SUM(total\_amount)}, and \texttt{AVG(fare\_amount)}. Only 3 of 11 columns are needed.
-    \item \textbf{Q2\_GroupBy\_Hourly (Hash Aggregation):} Filters \texttt{fare\_amount > 0}, extracts pickup hour via \texttt{HOUR(tpep\_pickup\_datetime)}, and groups by \texttt{(pickup\_hour, payment\_type)} to compute trip counts and mean tip ratio (\texttt{tip\_amount / fare\_amount}).
-    \item \textbf{Q3\_Star\_Join (Multi-Way Broadcast/Shuffle Join):} Performs a two-way star join between trips and \texttt{taxi\_zone\_lookup} on both \texttt{PULocationID} and \texttt{DOLocationID}, aggregates trip count and total revenue by \texttt{(PU\_Borough, DO\_Borough)}, and returns the top 15 inter-borough corridors.
-    \item \textbf{Q4\_Window\_TopN (Partition Pruning \& Top-$N$):} Filters a selective 7-day window (\texttt{2024-01-08} $\le$ \texttt{pickup\_date} $\le$ \texttt{2024-01-14}), aggregates revenue and trip count by \texttt{PULocationID}, and selects the top 10 zones by revenue.
+    \item \textbf{Q1\_Scan\_Filter (Projection \& Predicate Pushdown):} References only 3 of 11 columns.
+    \item \textbf{Q2\_GroupBy\_Hourly (Hash Aggregation):} Extracts hour-of-day and aggregates across 24 hours $\times$ payment types.
+    \item \textbf{Q3\_Star\_Join (Multi-Way Broadcast/Shuffle Join):} Joins trips twice against \texttt{taxi\_zone\_lookup} (\texttt{PULocationID}, \texttt{DOLocationID}).
+    \item \textbf{Q4\_Window\_TopN (Partition Pruning \& Top-$N$):} Filters a selective 7-day range (\texttt{2024-01-08} to \texttt{2024-01-14}).
 \end{itemize}
+
+\begin{lstlisting}[language=SQL, caption={SQL equivalents of the four PySpark analytical workloads (Q1--Q4).}]
+-- Q1_Scan_Filter
+SELECT COUNT(*), SUM(total_amount), AVG(fare_amount)
+FROM trips WHERE trip_distance > 5.0;
+
+-- Q2_GroupBy_Hourly
+SELECT HOUR(tpep_pickup_datetime) AS pickup_hour, payment_type,
+       COUNT(*) AS trips, AVG(tip_amount / fare_amount) AS avg_tip_ratio
+FROM trips WHERE fare_amount > 0 GROUP BY pickup_hour, payment_type;
+
+-- Q3_Star_Join
+SELECT pu.Borough AS PU_Borough, do.Borough AS DO_Borough,
+       COUNT(*) AS trips, SUM(t.total_amount) AS revenue
+FROM trips t
+JOIN zones pu ON t.PULocationID = pu.LocationID
+JOIN zones do ON t.DOLocationID = do.LocationID
+GROUP BY pu.Borough, do.Borough ORDER BY trips DESC LIMIT 15;
+
+-- Q4_Window_TopN
+SELECT PULocationID, SUM(total_amount) AS revenue, COUNT(*) AS trips
+FROM trips WHERE pickup_date BETWEEN '2024-01-08' AND '2024-01-14'
+GROUP BY PULocationID ORDER BY revenue DESC LIMIT 10;
+\end{lstlisting}
 
 \subsection{Timing Protocol and AQE Ablation Matrix}
 To avoid cold-JVM bias and inter-query caching artifacts, \texttt{spark.catalog.clearCache()} was invoked prior to every execution. Each $(\text{slice}, \text{format}, \text{query})$ configuration underwent $1$ warm-up execution (discarded) followed by $3$ timed repetitions via \texttt{collect()}, reporting arithmetic mean, sample standard deviation, and minimum latency.
@@ -234,7 +316,25 @@ Figure~\ref{fig:scaling} plots execution latency as input volume grows $3.22\tim
     \label{fig:scaling}
 \end{figure}
 
-CSV exhibits near-linear scaling proportional to row growth across every query: $+2.84\times$ on \texttt{Q1} ($11.90\text{s} \to 33.82\text{s}$), $+2.91\times$ on \texttt{Q2} ($13.13\text{s} \to 38.18\text{s}$), $+2.88\times$ on \texttt{Q3} ($13.80\text{s} \to 39.78\text{s}$), and $+3.09\times$ on \texttt{Q4} ($12.89\text{s} \to 39.88\text{s}$). Because CSV parsing is CPU-bound per byte, the absolute latency penalty widens rapidly with dataset size. By contrast, unpartitioned Parquet and ORC scale sub-linearly ($0.79\times$--$1.39\times$ across all four queries), remaining near fixed Spark driver/stage scheduling latency ($\sim 0.8$--$3.3\text{s}$). Meanwhile, \texttt{parquet\_partitioned} scales $2.06\times$--$2.69\times$ on full scans \texttt{Q1}--\texttt{Q3} because daily directory count grows alongside data duration ($32 \to 92$ partitions).
+CSV exhibits near-linear scaling proportional to row growth across every query: $+2.84\times$ on \texttt{Q1} ($11.90\text{s} \to 33.82\text{s}$), $+2.91\times$ on \texttt{Q2} ($13.13\text{s} \to 38.18\text{s}$), $+2.88\times$ on \texttt{Q3} ($13.80\text{s} \to 39.78\text{s}$), and $+3.09\times$ on \texttt{Q4} ($12.89\text{s} \to 39.88\text{s}$). Table~\ref{tab:scaling} summarizes the complete $1\text{m} \to 3\text{m}$ latency growth ratios alongside the $3.22\times$ increase in input row count.
+
+\begin{table}[H]
+\centering
+\caption{Latency growth ratio ($\text{mean}_{3\text{m}} / \text{mean}_{1\text{m}}$) when input volume grows $3.22\times$ ($2.96\text{M} \to 9.55\text{M}$ rows).}
+\label{tab:scaling}
+\begin{tabular}{lrrrr}
+\toprule
+\textbf{Query} & \textbf{\texttt{csv}} & \textbf{\texttt{parquet}} & \textbf{\texttt{orc}} & \textbf{\texttt{parquet\_part}} \\
+\midrule
+\texttt{Q1\_Scan\_Filter} & $2.84\times$ & $\mathbf{0.83\times}$ & $1.10\times$ & $2.06\times$ \\
+\texttt{Q2\_GroupBy\_Hourly} & $2.91\times$ & $1.39\times$ & $\mathbf{1.27\times}$ & $2.69\times$ \\
+\texttt{Q3\_Star\_Join} & $2.88\times$ & $1.33\times$ & $\mathbf{0.99\times}$ & $2.47\times$ \\
+\texttt{Q4\_Window\_TopN} & $3.09\times$ & $0.79\times$ & $0.87\times$ & $\mathbf{0.69\times}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Because CSV parsing is CPU-bound per byte, the absolute latency penalty widens rapidly with dataset size. By contrast, unpartitioned Parquet and ORC scale sub-linearly ($0.79\times$--$1.39\times$ across all four queries), remaining near fixed Spark driver/stage scheduling latency ($\sim 0.8$--$3.3\text{s}$). Meanwhile, \texttt{parquet\_partitioned} scales $2.06\times$--$2.69\times$ on full scans \texttt{Q1}--\texttt{Q3} because daily directory count grows alongside data duration ($32 \to 92$ partitions).
 
 \subsection{Adaptive Query Execution and Shuffle Partition Tuning (RQ3)}
 Table~\ref{tab:aqe} and Figure~\ref{fig:aqe} evaluate the joint effect of AQE and \texttt{spark.sql.shuffle.partitions} on \texttt{3m} unpartitioned Parquet.
@@ -287,6 +387,25 @@ Through \textbf{FormatBench}, we empirically quantified how storage serializatio
     \item \textbf{Match Partition Granularity to File-Size Budgets:} Partitioning by day improved selective 7-day queries (\texttt{Q4}: $0.884\text{s}$ vs.\ $0.955\text{s}$) but degraded full-table scans (\texttt{Q1}--\texttt{Q3}) by $1.59\times$--$3.27\times$ due to $\sim 2\,\text{MB}$ small files. Partition keys should keep individual files at tens to hundreds of megabytes (e.g., monthly rather than daily partitioning at $\sim 60\,\text{MB/month}$ scale).
     \item \textbf{Enable AQE and Right-Size Shuffle Partitions:} Pairing AQE with data-proportional \texttt{shuffle.partitions} ($16$ vs.\ $200$) removes up to $42.7\%$ of aggregation and join overhead.
 \end{enumerate}
+
+Table~\ref{tab:guidelines} consolidates these findings into a concise engineering reference.
+
+\begin{table}[H]
+\centering
+\caption{Empirical layout and configuration recommendations derived from FormatBench (\texttt{3m}, $9.55\text{M}$ rows).}
+\label{tab:guidelines}
+\begin{tabular}{lll}
+\toprule
+\textbf{Workload / Priority} & \textbf{Recommended Setup} & \textbf{Measured Basis} \\
+\midrule
+Minimum storage footprint & Unpartitioned \texttt{parquet} (Snappy) & $183.35\,\text{MB}$ ($79.7\%$ less than CSV) \\
+Simple column-projected scans & Unpartitioned \texttt{parquet} & $0.761\,\text{s}$ (\texttt{Q1}, $44.5\times$ vs.\ CSV) \\
+Heavy group-by / star-schema joins & Unpartitioned \texttt{orc} or \texttt{parquet} & $2.27$--$2.53\,\text{s}$ (\texttt{ORC}, low variance) \\
+Narrow date-range queries & Partitioned \texttt{parquet} (coarse key) & $0.884\,\text{s}$ (\texttt{Q4}, $7.5\%$ faster than flat) \\
+General Spark SQL execution & AQE \texttt{true} + sized shuffle parts & $1.55\times$--$1.74\times$ faster vs.\ default $200$ \\
+\bottomrule
+\end{tabular}
+\end{table}
 
 \paragraph{Future Work.} Natural extensions of this work include: (i) evaluating coarser monthly partitioning (\texttt{year\_month}) alongside open lakehouse table formats (\textbf{Apache Iceberg} and \textbf{Delta Lake}) with automated small-file compaction and Z-ordering; (ii) scaling experiments to a containerized multi-worker Spark cluster ($1$--$4$ workers) to quantify network shuffle and broadcast-join thresholds; and (iii) extending the dataset horizon to $12$--$24$ months ($35\text{M}$+ rows) to characterize memory spill-to-disk behavior under constrained executor RAM.
 
